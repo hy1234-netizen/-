@@ -1,6 +1,7 @@
 ﻿
 #include "crow.h"
-#include <sqlite3.h>
+#include <libpq-fe.h>
+
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
@@ -8,6 +9,7 @@
 #include <iostream>
 #include <unordered_map>
 #include <cctype>
+#include <vector>
 
 // ========================================
 // 파일 읽기
@@ -48,21 +50,7 @@ std::string escape_html(const std::string& value) {
 }
 
 // ========================================
-// SQLite 문자열 가져오기
-// ========================================
-
-std::string column_text(sqlite3_stmt* stmt, int index) {
-    const unsigned char* value = sqlite3_column_text(stmt, index);
-
-    if (!value) {
-        return "";
-    }
-
-    return reinterpret_cast<const char*>(value);
-}
-
-// ========================================
-// HTML 표시 영역 교체
+// HTML 영역 교체
 // ========================================
 
 void replace_marker(
@@ -78,7 +66,7 @@ void replace_marker(
 }
 
 // ========================================
-// HTML 폼 데이터 디코딩
+// 폼 데이터 디코딩
 // ========================================
 
 std::string decode_form(const std::string& value) {
@@ -91,8 +79,12 @@ std::string decode_form(const std::string& value) {
         else if (
             value[i] == '%' &&
             i + 2 < value.size() &&
-            std::isxdigit(static_cast<unsigned char>(value[i + 1])) &&
-            std::isxdigit(static_cast<unsigned char>(value[i + 2]))
+            std::isxdigit(
+                static_cast<unsigned char>(value[i + 1])
+            ) &&
+            std::isxdigit(
+                static_cast<unsigned char>(value[i + 2])
+            )
         ) {
             result += static_cast<char>(
                 std::stoi(value.substr(i + 1, 2), nullptr, 16)
@@ -123,8 +115,11 @@ parse_form(const std::string& body) {
         size_t pos = part.find('=');
 
         if (pos != std::string::npos) {
-            std::string key = decode_form(part.substr(0, pos));
-            std::string value = decode_form(part.substr(pos + 1));
+            std::string key =
+                decode_form(part.substr(0, pos));
+
+            std::string value =
+                decode_form(part.substr(pos + 1));
 
             fields[key] = value;
         }
@@ -134,21 +129,28 @@ parse_form(const std::string& body) {
 }
 
 // ========================================
-// 데이터베이스 연결
+// PostgreSQL 연결
 // ========================================
 
-sqlite3* open_database() {
-    sqlite3* db = nullptr;
+PGconn* open_database() {
+    const char* database_url =
+        std::getenv("DATABASE_URL");
 
-    if (sqlite3_open("poems.db", &db) != SQLITE_OK) {
-        std::cerr << "DB 연결 실패: "
-                  << (db ? sqlite3_errmsg(db) : "unknown")
+    if (!database_url || std::string(database_url).empty()) {
+        std::cerr << "DATABASE_URL 환경변수가 없습니다."
                   << std::endl;
 
-        if (db) {
-            sqlite3_close(db);
-        }
+        return nullptr;
+    }
 
+    PGconn* db = PQconnectdb(database_url);
+
+    if (PQstatus(db) != CONNECTION_OK) {
+        std::cerr << "DB 연결 실패: "
+                  << PQerrorMessage(db)
+                  << std::endl;
+
+        PQfinish(db);
         return nullptr;
     }
 
@@ -156,15 +158,59 @@ sqlite3* open_database() {
 }
 
 // ========================================
-// HTML 응답 생성
+// HTML 응답
 // ========================================
 
 crow::response html_response(const std::string& html) {
     crow::response res(html);
-    res.set_header("Content-Type", "text/html; charset=utf-8");
+
+    res.set_header(
+        "Content-Type",
+        "text/html; charset=utf-8"
+    );
 
     return res;
 }
+
+
+// ========================================
+// 데이터베이스 초기화
+// ========================================
+
+bool initialize_database() {
+    PGconn* db = open_database();
+
+    if (!db) {
+        return false;
+    }
+
+    const char* sql = R"(
+        CREATE TABLE IF NOT EXISTS public.poems (
+            id SERIAL PRIMARY KEY,
+            title TEXT NOT NULL,
+            author TEXT NOT NULL,
+            content TEXT NOT NULL,
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+    )";
+
+    PGresult* result = PQexec(db, sql);
+
+    bool success =
+        PQresultStatus(result) == PGRES_COMMAND_OK;
+
+    if (!success) {
+        std::cerr << "테이블 생성 실패: "
+                  << PQerrorMessage(db)
+                  << std::endl;
+    }
+
+    PQclear(result);
+    PQfinish(db);
+
+    return success;
+}
+
 
 // ========================================
 // 메인 함수
@@ -174,116 +220,88 @@ int main() {
     crow::SimpleApp app;
 
     // ------------------------------------
-    // 데이터베이스 생성 및 초기화
+    // DB 초기화
     // ------------------------------------
 
-    sqlite3* db = open_database();
-
-    if (!db) {
-        return 1;
-    }
-
-    const char* create_sql = R"(
-        CREATE TABLE IF NOT EXISTS poems (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            title TEXT NOT NULL,
-            author TEXT NOT NULL,
-            content TEXT NOT NULL
-        );
-    )";
-
-    char* error_message = nullptr;
-
-    if (sqlite3_exec(
-        db,
-        create_sql,
-        nullptr,
-        nullptr,
-        &error_message
-    ) != SQLITE_OK) {
-
-        std::cerr << "테이블 생성 실패: "
-                  << error_message << std::endl;
-
-        sqlite3_free(error_message);
-        sqlite3_close(db);
+    if (!initialize_database()) {
+        std::cerr << "데이터베이스 초기화 실패"
+                  << std::endl;
 
         return 1;
     }
 
-    sqlite3_close(db);
-
-    std::cout << "SQLite 초기화 완료" << std::endl;
+    std::cout << "PostgreSQL 연결 완료" << std::endl;
 
     // ====================================
     // 메인 페이지
     // ====================================
 
     CROW_ROUTE(app, "/")([]() {
-        std::string html = read_file("templates/index.html");
+        std::string html = read_file("index.html");
 
         if (html.empty()) {
-            return crow::response(404, "index.html not found");
+            return crow::response(
+                404, "index.html not found"
+            );
         }
 
-        sqlite3* db = open_database();
+        PGconn* db = open_database();
 
         if (!db) {
-            return crow::response(500, "DB open failed");
+            return crow::response(
+                500, "DB open failed"
+            );
         }
 
-        sqlite3_stmt* stmt = nullptr;
-
         const char* sql =
-            "SELECT id, title, author FROM poems "
-            "ORDER BY id DESC LIMIT 6";
+            "SELECT id, title, author "
+            "FROM poems ORDER BY id DESC LIMIT 6";
 
-        if (sqlite3_prepare_v2(
-            db, sql, -1, &stmt, nullptr
-        ) != SQLITE_OK) {
-            std::string error = sqlite3_errmsg(db);
-            sqlite3_close(db);
+        PGresult* result = PQexec(db, sql);
 
-            return crow::response(500, error);
+        if (PQresultStatus(result) != PGRES_TUPLES_OK) {
+            PQclear(result);
+            PQfinish(db);
+
+            return crow::response(
+                500, "시 목록을 읽지 못했습니다."
+            );
         }
 
         std::string cards = "<div class=\"poem-grid\">";
 
-        int status;
+        int count = PQntuples(result);
 
-        while ((status = sqlite3_step(stmt)) == SQLITE_ROW) {
-            int id = sqlite3_column_int(stmt, 0);
-
+        for (int i = 0; i < count; ++i) {
+            std::string id = PQgetvalue(result, i, 0);
             std::string title =
-                escape_html(column_text(stmt, 1));
-
+                escape_html(PQgetvalue(result, i, 1));
             std::string author =
-                escape_html(column_text(stmt, 2));
+                escape_html(PQgetvalue(result, i, 2));
 
             cards += "<a class=\"poem-card\" href=\"/poem/";
-            cards += std::to_string(id);
+            cards += id;
             cards += "\">";
 
             cards += "<h3>" + title + "</h3>";
             cards += "<p>" + author + "</p>";
-
             cards += "</a>";
         }
 
-        sqlite3_finalize(stmt);
-        sqlite3_close(db);
-
-        if (status != SQLITE_DONE) {
-            return crow::response(500, "시 목록을 읽지 못했습니다.");
-        }
+        PQclear(result);
+        PQfinish(db);
 
         cards += "</div>";
 
-        if (cards == "<div class=\"poem-grid\"></div>") {
+        if (count == 0) {
             cards = "<p>아직 등록된 시가 없습니다.</p>";
         }
 
-        replace_marker(html, "<!-- POEM_CARDS -->", cards);
+        replace_marker(
+            html,
+            "<!-- POEM_CARDS -->",
+            cards
+        );
 
         return html_response(html);
     });
@@ -292,15 +310,21 @@ int main() {
     // CSS
     // ====================================
 
-    CROW_ROUTE(app, "/templates/css")([]() {
-        std::string css = read_file("templates/style.css");
+    CROW_ROUTE(app, "/css")([]() {
+        std::string css = read_file("style.css");
 
         if (css.empty()) {
-            return crow::response(404, "style.css not found");
+            return crow::response(
+                404, "style.css not found"
+            );
         }
 
         crow::response res(css);
-        res.set_header("Content-Type", "text/css; charset=utf-8");
+
+        res.set_header(
+            "Content-Type",
+            "text/css; charset=utf-8"
+        );
 
         return res;
     });
@@ -310,58 +334,69 @@ int main() {
     // ====================================
 
     CROW_ROUTE(app, "/poem/<int>")([](int id) {
-        std::string html = read_file("templates/poems.html");
+        std::string html = read_file("poems.html");
 
         if (html.empty()) {
-            return crow::response(404, "poems.html not found");
+            return crow::response(
+                404, "poems.html not found"
+            );
         }
 
-        sqlite3* db = open_database();
+        PGconn* db = open_database();
 
         if (!db) {
-            return crow::response(500, "DB open failed");
+            return crow::response(
+                500, "DB open failed"
+            );
         }
 
-        sqlite3_stmt* stmt = nullptr;
+        std::string id_text = std::to_string(id);
 
-        const char* sql =
-            "SELECT title, author, content FROM poems WHERE id = ?";
+        const char* params[] = {
+            id_text.c_str()
+        };
 
-        if (sqlite3_prepare_v2(
-            db, sql, -1, &stmt, nullptr
-        ) != SQLITE_OK) {
-            std::string error = sqlite3_errmsg(db);
-            sqlite3_close(db);
+        PGresult* result = PQexecParams(
+            db,
+            "SELECT title, author, content "
+            "FROM poems WHERE id = $1",
+            1,
+            nullptr,
+            params,
+            nullptr,
+            nullptr,
+            0
+        );
 
-            return crow::response(500, error);
+        if (PQresultStatus(result) != PGRES_TUPLES_OK) {
+            PQclear(result);
+            PQfinish(db);
+
+            return crow::response(
+                500, "시를 읽지 못했습니다."
+            );
         }
 
-        sqlite3_bind_int(stmt, 1, id);
+        if (PQntuples(result) == 0) {
+            PQclear(result);
+            PQfinish(db);
 
-        int status = sqlite3_step(stmt);
-
-        if (status != SQLITE_ROW) {
-            sqlite3_finalize(stmt);
-            sqlite3_close(db);
-
-            if (status == SQLITE_DONE) {
-                return crow::response(404, "시를 찾을 수 없습니다.");
-            }
-
-            return crow::response(500, "시를 읽지 못했습니다.");
+            return crow::response(
+                404, "시를 찾을 수 없습니다."
+            );
         }
 
         std::string title =
-            escape_html(column_text(stmt, 0));
+            escape_html(PQgetvalue(result, 0, 0));
 
         std::string author =
-            escape_html(column_text(stmt, 1));
+            escape_html(PQgetvalue(result, 0, 1));
 
         std::string content =
-            escape_html(column_text(stmt, 2));
+            escape_html(PQgetvalue(result, 0, 2));
 
-        sqlite3_finalize(stmt);
-        sqlite3_close(db);
+        PQclear(result);
+        PQfinish(db);
 
         replace_marker(html, "<!-- TITLE -->", title);
         replace_marker(html, "<!-- AUTHOR -->", author);
@@ -375,47 +410,52 @@ int main() {
     // ====================================
 
     CROW_ROUTE(app, "/poems")([]() {
-        std::string html = read_file("templates/poems.html");
+        std::string html = read_file("poems.html");
 
         if (html.empty()) {
-            return crow::response(404, "poems.html not found");
+            return crow::response(
+                404, "poems.html not found"
+            );
         }
 
-        sqlite3* db = open_database();
+        PGconn* db = open_database();
 
         if (!db) {
-            return crow::response(500, "DB open failed");
+            return crow::response(
+                500, "DB open failed"
+            );
         }
 
-        sqlite3_stmt* stmt = nullptr;
+        PGresult* result = PQexec(
+            db,
+            "SELECT id, title, author "
+            "FROM poems ORDER BY id DESC"
+        );
 
-        const char* sql =
-            "SELECT id, title, author FROM poems ORDER BY id DESC";
+        if (PQresultStatus(result) != PGRES_TUPLES_OK) {
+            PQclear(result);
+            PQfinish(db);
 
-        if (sqlite3_prepare_v2(
-            db, sql, -1, &stmt, nullptr
-        ) != SQLITE_OK) {
-            std::string error = sqlite3_errmsg(db);
-            sqlite3_close(db);
-
-            return crow::response(500, error);
+            return crow::response(
+                500, "시 목록을 읽지 못했습니다."
+            );
         }
 
         std::string cards = "<div class=\"poem-grid\">";
 
-        int status;
+        int count = PQntuples(result);
 
-        while ((status = sqlite3_step(stmt)) == SQLITE_ROW) {
-            int id = sqlite3_column_int(stmt, 0);
+        for (int i = 0; i < count; ++i) {
+            std::string id = PQgetvalue(result, i, 0);
 
             std::string title =
-                escape_html(column_text(stmt, 1));
+                escape_html(PQgetvalue(result, i, 1));
 
             std::string author =
-                escape_html(column_text(stmt, 2));
+                escape_html(PQgetvalue(result, i, 2));
 
             cards += "<a class=\"poem-card\" href=\"/poem/";
-            cards += std::to_string(id);
+            cards += id;
             cards += "\">";
 
             cards += "<h2>" + title + "</h2>";
@@ -425,20 +465,20 @@ int main() {
             cards += "</a>";
         }
 
-        sqlite3_finalize(stmt);
-        sqlite3_close(db);
-
-        if (status != SQLITE_DONE) {
-            return crow::response(500, "시 목록을 읽지 못했습니다.");
-        }
+        PQclear(result);
+        PQfinish(db);
 
         cards += "</div>";
 
-        if (cards == "<div class=\"poem-grid\"></div>") {
+        if (count == 0) {
             cards = "<p>등록된 시가 없습니다.</p>";
         }
 
-        replace_marker(html, "<!-- POEM_LIST -->", cards);
+        replace_marker(
+            html,
+            "<!-- POEM_LIST -->",
+            cards
+        );
 
         return html_response(html);
     });
@@ -447,12 +487,15 @@ int main() {
     // 시 작성 페이지
     // ====================================
 
-    CROW_ROUTE(app, "/write").methods(crow::HTTPMethod::GET)
+    CROW_ROUTE(app, "/write")
+        .methods(crow::HTTPMethod::GET)
     ([]() {
-        std::string html = read_file("templates/write.html");
+        std::string html = read_file("write.html");
 
         if (html.empty()) {
-            return crow::response(404, "write.html not found");
+            return crow::response(
+                404, "write.html not found"
+            );
         }
 
         return html_response(html);
@@ -462,7 +505,8 @@ int main() {
     // 시 저장
     // ====================================
 
-    CROW_ROUTE(app, "/write").methods(crow::HTTPMethod::POST)
+    CROW_ROUTE(app, "/write")
+        .methods(crow::HTTPMethod::POST)
     ([](const crow::request& req) {
         auto fields = parse_form(req.body);
 
@@ -471,51 +515,53 @@ int main() {
             fields["author"].empty() ||
             fields["content"].empty()
         ) {
-            return crow::response(400, "빈 입력란이 있습니다.");
+            return crow::response(
+                400, "빈 입력란이 있습니다."
+            );
         }
 
-        sqlite3* db = open_database();
+        PGconn* db = open_database();
 
         if (!db) {
-            return crow::response(500, "DB open failed");
+            return crow::response(
+                500, "DB open failed"
+            );
         }
 
-        sqlite3_stmt* stmt = nullptr;
+        const char* params[] = {
+            fields["title"].c_str(),
+            fields["author"].c_str(),
+            fields["content"].c_str()
+        };
 
-        const char* sql =
+        PGresult* result = PQexecParams(
+            db,
             "INSERT INTO poems (title, author, content) "
-            "VALUES (?, ?, ?)";
+            "VALUES ($1, $2, $3)",
+            3,
+            nullptr,
+            params,
+            nullptr,
+            nullptr,
+            0
+        );
 
-        if (sqlite3_prepare_v2(
-            db, sql, -1, &stmt, nullptr
-        ) != SQLITE_OK) {
-            std::string error = sqlite3_errmsg(db);
-            sqlite3_close(db);
+        bool success =
+            PQresultStatus(result) == PGRES_COMMAND_OK;
 
-            return crow::response(500, error);
+        if (!success) {
+            std::cerr << "시 저장 실패: "
+                      << PQerrorMessage(db)
+                      << std::endl;
         }
 
-        sqlite3_bind_text(
-            stmt, 1, fields["title"].c_str(), -1, SQLITE_TRANSIENT
-        );
+        PQclear(result);
+        PQfinish(db);
 
-        sqlite3_bind_text(
-            stmt, 2, fields["author"].c_str(), -1, SQLITE_TRANSIENT
-        );
-
-        sqlite3_bind_text(
-            stmt, 3, fields["content"].c_str(), -1, SQLITE_TRANSIENT
-        );
-
-        int result = sqlite3_step(stmt);
-
-        std::string error = sqlite3_errmsg(db);
-
-        sqlite3_finalize(stmt);
-        sqlite3_close(db);
-
-        if (result != SQLITE_DONE) {
-            return crow::response(500, error);
+        if (!success) {
+            return crow::response(
+                500, "시 저장에 실패했습니다."
+            );
         }
 
         crow::response res(303);
@@ -528,28 +574,31 @@ int main() {
     // 서버 실행
     // ====================================
 
-std::cout << "시의 바다 서버 실행" << std::endl;
+    int port = 10000;
 
-int port = 18080;
+    const char* env_port = std::getenv("PORT");
 
-const char* env_port = std::getenv("PORT");
-
-if (env_port != nullptr) {
-    try {
-        port = std::stoi(env_port);
+    if (env_port != nullptr) {
+        try {
+            port = std::stoi(env_port);
+        }
+        catch (...) {
+            std::cerr << "PORT 설정 오류" << std::endl;
+            return 1;
+        }
     }
-    catch (...) {
-        std::cerr << "PORT 환경변수가 올바르지 않습니다."
-                  << std::endl;
+
+    if (port < 1 || port > 65535) {
+        std::cerr << "잘못된 PORT입니다." << std::endl;
         return 1;
     }
-}
 
-std::cout << "Port: " << port << std::endl;
+    std::cout << "시의 바다 서버 실행" << std::endl;
+    std::cout << "Port: " << port << std::endl;
 
-app.bindaddr("0.0.0.0")
-   .port(port)
-   .run();
+    app.bindaddr("0.0.0.0")
+       .port(port)
+       .run();
 
     return 0;
 }
